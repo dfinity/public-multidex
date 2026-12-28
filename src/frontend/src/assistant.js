@@ -98,11 +98,11 @@ const ASSIST_VERIFY_STEPS = 2;
 // AI_MAX_PROMPT_BYTES (32,768 — GHSA-c6g7), so ONE oversized OQL read used to
 // wedge the assistant for the rest of the page load: every later prompt
 // carried the giant tool turn and was refused. Rows fed back to the model are
-// capped like the candles tool's 48 (plus a character clamp for wide rows —
+// capped like the candles tool's 48 (plus a byte clamp for wide rows —
 // the full rows still reach the user via the Workings dialog), and
 // assistantFullPrompt trims what it sends so the rebuilt prompt always fits.
 const ASSIST_MAX_RESULT_ROWS = 48;      // mirrors the candles feed-back cap
-const ASSIST_MAX_RESULT_CHARS = 16000;  // one tool turn's serialisation clamp
+const ASSIST_MAX_RESULT_BYTES = 16000;  // one tool turn's serialisation clamp
 const ASSIST_PROMPT_BUDGET = 30000;     // UTF-8 BYTES — < backend AI_MAX_PROMPT_BYTES (32768)
 // The system prefix is budgeted (task 1793497427: the long-form venue prose
 // rides the venue READ tool, every block keeps its load-bearing sentences,
@@ -974,34 +974,137 @@ function assistantSystemPromptCached(schemaText) {
   return text;
 }
 
-function assistantFullPrompt(schemaText) {
-  const sys = assistantSystemPromptCached(schemaText);
-  const render = (turns) => sys + "\n\n=== CONVERSATION ===\n"
+const utf8Bytes = (s) => new TextEncoder().encode(s).length;
+
+function renderPrompt(sys, turns) {
+  return sys + "\n\n=== CONVERSATION ===\n"
     + turns.map((t) => t.role.toUpperCase() + ": " + t.text).join("\n\n")
     + "\n\nASSISTANT (one JSON object only):";
-  let turns = _asstTurns.slice();
-  let prompt = render(turns);
-  // Keep the rebuilt prompt under the backend's aiComplete size guard
-  // (AI_MAX_PROMPT_BYTES, GHSA-c6g7): an oversized transcript trips it on
-  // every later call, wedging the pane until reload (#46.1). Trim per call —
-  // elide the OLDEST tool feed-backs (the bulk) first, then drop the oldest
-  // turns outright, always keeping the newest turn. _asstTurns itself stays
-  // intact, so the chat and the Workings keep the full history.
-  const ELIDED = "(older tool output elided to fit the prompt — re-run the query if needed)";
-  // Measure what the wire sees: the backend guard counts UTF-8 BYTES
-  // (Text.encodeUtf8), not UTF-16 code units — a CJK/emoji-heavy transcript
-  // sits under 30,000 units yet serialises past 32,768 bytes and gets a hard
-  // "Prompt too long" instead of the silent eliding this loop exists for.
-  // Transcripts are small, so a straight re-encode per iteration is fine.
-  const utf8Bytes = (s) => new TextEncoder().encode(s).length;
-  while (utf8Bytes(prompt) > ASSIST_PROMPT_BUDGET) {
-    const i = turns.findIndex((t) => t.role === "tool" && t.text.length > ELIDED.length);
-    if (i >= 0) turns[i] = { role: "tool", text: ELIDED };
-    else if (turns.length > 1) turns = turns.slice(1);
-    else break;   // a single enormous turn — nothing left to trim client-side
-    prompt = render(turns);
+}
+
+// Build successively smaller whole-row versions, including each tool's
+// data markers and notices. Only the largest goes into the transcript.
+function rowOptions(count, format, hint) {
+  const options = [];
+  function offer(text, hint = false) {
+    const bytes = utf8Bytes(text);
+    if (bytes <= ASSIST_MAX_RESULT_BYTES && (!options.length || bytes < options.at(-1).bytes)) {
+      options.push({ text, bytes, hint });
+    }
   }
-  return prompt;
+  for (let n = Math.min(count, ASSIST_MAX_RESULT_ROWS); ; n = Math.ceil(n / 2)) {
+    offer(format(n));
+    if (n <= 1) break;
+  }
+  offer(hint, true);
+  return options;
+}
+
+function queryOptions(objs, notes) {
+  const wrap = (text) => "QUERY RESULT: " + ASST_FENCE.wrap(text + notes);
+  return rowOptions(objs.length, (n) => {
+    const fed = objs.slice(0, n);
+    const capNote = fed.length < objs.length
+      ? " (first " + fed.length + " of " + objs.length + " rows — narrow the query: select fewer fields, a tighter where, or a server-side aggregate (groupBy + aggregate count/sum) instead of pulling rows)"
+      : "";
+    return wrap(asstJson(fed) + capNote);
+  }, wrap("Result too large. Please select fewer fields."));
+}
+
+function candleOptions(candles, prefix, more) {
+  return rowOptions(candles.length, (n) => {
+    const rows = candles.slice(-n);
+    const note = n < candles.length ? " (last " + n + " of " + candles.length + " candles)" : "";
+    return prefix + ASST_FENCE.wrap(asstJson(rows)) + note + more;
+  }, "CANDLES: page too large. Request a shorter period." + more);
+}
+
+function assistantFullPrompt(schemaText, runStart, reads) {
+  const sys = assistantSystemPromptCached(schemaText);
+  let history = _asstTurns.slice(0, runStart);
+  const current = _asstTurns.slice(runStart);
+  const render = () => renderPrompt(sys, history.concat(current));
+  let prompt = render();
+  if (utf8Bytes(prompt) <= ASSIST_PROMPT_BUDGET) return prompt;
+
+  // Trim older tool output first. Never elide a confirmation outcome or
+  // drop a request while leaving the action it led to in the prompt.
+  const ELIDED = "(older tool output elided to fit the prompt — re-run the query if needed)";
+  const isVerdict = (t) => t.text.startsWith("ACTION RESULT:")
+    || t.text === ASST_DECLINED_RESULT || t.text === ASST_PENDING_LOST_TOOL;
+  for (let i = 0; i < history.length; i++) {
+    const t = history[i];
+    if (t.role !== "tool" || t.text.length <= ELIDED.length || isVerdict(t)) continue;
+    history[i] = { role: "tool", text: ELIDED };
+    prompt = render();
+    if (utf8Bytes(prompt) <= ASSIST_PROMPT_BUDGET) return prompt;
+  }
+
+  // Drop whole exchanges, keeping the one a short follow-up like "yes"
+  // refers to. All steps of the current request stay together.
+  for (;;) {
+    const next = history.findIndex((t, i) => i > 0 && t.role === "user");
+    if (next < 0) break;
+    history.splice(0, next);
+    prompt = render();
+    if (utf8Bytes(prompt) <= ASSIST_PROMPT_BUDGET) return prompt;
+  }
+
+  // Keep the previous question, answer and any action/verdict pairs.
+  // Remove earlier read calls together with their results.
+  history = history.filter((t, i) => {
+    if (t.role === "tool") return isVerdict(t);
+    if (t.role === "assistant" && history[i + 1]?.role === "tool") return isVerdict(history[i + 1]);
+    return true;
+  });
+
+  return fitCurrentReads(sys, history, current, reads);
+}
+
+function fitCurrentReads(sys, history, current, reads) {
+  // Reserve one whole row per read alongside all current calls, action
+  // outcomes and their verification steps. Only then fit prior context.
+  const turns = current.slice();
+  const choices = reads.map(({ index, options }) => {
+    let at = options.length - 1;
+    if (at > 0 && options[at].hint) at--;
+    turns[index] = { role: "tool", text: options[at].text };
+    return { index, options, at };
+  });
+  const minimum = utf8Bytes(renderPrompt(sys, turns));
+  const historyBytes = utf8Bytes(renderPrompt(sys, history.concat(turns))) - minimum;
+  let room = ASSIST_PROMPT_BUDGET - minimum;
+  function select(read, at) {
+    room += read.options[read.at].bytes - read.options[at].bytes;
+    read.at = at;
+    turns[read.index] = { role: "tool", text: read.options[at].text };
+  }
+  // When two single rows cannot coexist, give up the older one first.
+  // A refresh or verification must win over a stale snapshot.
+  for (const read of choices) {
+    if (room >= 0) break;
+    if (read.at + 1 < read.options.length) select(read, read.at + 1);
+  }
+  if (room < 0) return null;
+
+  if (historyBytes <= room) room -= historyBytes;
+  else history = [];
+
+  // Share spare space across tables, giving newer results first choice
+  // in each round. Each step adds only complete rows on the wire.
+  choices.reverse();
+  let grew;
+  do {
+    grew = false;
+    for (const read of choices) {
+      const { options, at } = read;
+      if (at > 0 && options[at - 1].bytes - options[at].bytes <= room) {
+        select(read, at - 1);
+        grew = true;
+      }
+    }
+  } while (grew);
+  return renderPrompt(sys, history.concat(turns));
 }
 
 // Extract the first JSON object from the model's text (tolerates ``` fences / prose).
@@ -1507,6 +1610,8 @@ async function assistantRun() {
   // `landed` — whether any assistant/tool turn of THIS run reached the
   // transcript; a transport failure before that is the dangling-turn case.
   let landed = false;
+  const runStart = _asstTurns.length - 1;   // this user question
+  const reads = [];
   let budget = ASSIST_MAX_STEPS;
   let finished = false;   // a final reply (or a terminal failure) rendered
   try {
@@ -1523,7 +1628,13 @@ async function assistantRun() {
     }
     for (let step = 0; step < budget; step++) {
       if (step > 0) assistantSetStep("Thinking…");
-      const prompt = assistantFullPrompt(_oqlSchema);
+      const prompt = assistantFullPrompt(_oqlSchema, runStart, reads);
+      if (prompt === null) {
+        assistantAddNote("The question and results are too large to send together. Try a shorter question or select fewer fields.");
+        if (!landed) assistantPopDanglingTurn();
+        finished = true;
+        break;
+      }
       // The LLM HTTPS outcall can time out transiently (slow Gemini response on
       // the non-replicated sim outcall). Retry once before surfacing the error;
       // genuine errors (bad key, quota, parse) fall through immediately.
@@ -1610,6 +1721,7 @@ async function assistantRun() {
           }
         }
         const oql = asstJson(obj.oql);
+        const query = asstJson(obj);
         const qcan = obj.canister === "history" ? "history" : "exchange";
         // The raw OQL is deliberately NOT echoed into the chat (it read as
         // noise before every answer); it still lives in _asstTurns for the
@@ -1627,38 +1739,23 @@ async function assistantRun() {
           const degradedNote = res.degraded && res.degraded.length
             ? " (WARNING: " + res.degraded.length + " archive segment(s) unreachable — rows may be incomplete)"
             : "";
-          // Cap what feeds back to the model (#46.1) the way the candles tool
-          // does: first N rows, halved further while wide rows keep the
-          // serialisation over the character clamp (never below one row). The
-          // note tells the model to narrow the query instead of paging blind.
-          let fed = objs.slice(0, ASSIST_MAX_RESULT_ROWS);
-          let body = asstJson(fed);
-          while (fed.length > 1 && body.length > ASSIST_MAX_RESULT_CHARS) {
-            fed = fed.slice(0, Math.ceil(fed.length / 2));
-            body = asstJson(fed);
-          }
-          if (body.length > ASSIST_MAX_RESULT_CHARS) {
-            body = body.slice(0, ASSIST_MAX_RESULT_CHARS) + "…(row truncated)";
-          }
-          // The cap note STEERS (open-saas compact.ts capResult): it names the
-          // ways to narrow — fewer fields, a tighter where, a server-side
-          // aggregate — rather than inviting the model to page blind.
-          const capNote = fed.length < objs.length
-            ? " (first " + fed.length + " of " + objs.length + " rows — narrow the query: select fewer fields, a tighter where, or a server-side aggregate (groupBy + aggregate count/sum) instead of pulling rows)"
-            : "";
-          resultText = body + capNote + (res.hasMore ? " (truncated)" : "") + degradedNote;
+          const notes = (res.hasMore ? " (truncated)" : "") + degradedNote;
+          const options = queryOptions(objs, notes);
+          resultText = options[0].text;
+          // The assistant's query precedes the tool result in the transcript.
+          reads.push({ index: _asstTurns.length + 1 - runStart, options });
           assistantSetStep("Queried " + (obj.oql && obj.oql.start ? obj.oql.start : qcan) + ": " + objs.length + " row" + (objs.length === 1 ? "" : "s"));
         } catch (e) {
           const raw = e.message || String(e);
-          resultText = "QUERY ERROR (trap = fix query): " + raw;
+          resultText = "QUERY RESULT: " + ASST_FENCE.wrap("QUERY ERROR (trap = fix query): " + raw);
           // The failed query + trace go into the workings, not the chat — the
           // agent adjusts and its eventual answer is what the user sees.
           assistantRecordWorkingError("Query failed — adjusting", "[" + qcan + "] " + oql + "\n\n" + raw);
           assistantSetStep("Query failed — adjusting…");
         }
         if (stale()) return;   // the read may have rejected after a sign-out
-        _asstTurns.push({ role: "assistant", text: asstJson(obj) });
-        _asstTurns.push({ role: "tool", text: "QUERY RESULT: " + ASST_FENCE.wrap(resultText) });
+        _asstTurns.push({ role: "assistant", text: query });
+        _asstTurns.push({ role: "tool", text: resultText });
         landed = true;
         continue;
       }
@@ -1728,11 +1825,15 @@ async function assistantRun() {
             o: Number(c.open), h: Number(c.high), l: Number(c.low), c: Number(c.close),
             v: Number(c.volume),
           }));
-          resultText = rows.length
-            ? "CANDLES " + mkt + " @" + iv + "ms page " + page + " (oldest→newest; t=UTC; o/h/l/c ALREADY human units; v=0 means no trades — price tracked the oracle): "
-              + ASST_FENCE.wrap(asstJson(rows)) + (resp.hasMore ? " (older: page+1)" : "")
-            : "CANDLES: none — check marketId (see Available markets) and intervalMs.";
-          if (rows.length) assistantRecordWorking("Price history · " + mkt, rows.slice(-8));
+          if (rows.length) {
+            const prefix = "CANDLES " + mkt + " @" + iv + "ms page " + page + " (oldest→newest; t=UTC; o/h/l/c ALREADY human units; v=0 means no trades — price tracked the oracle): ";
+            const options = candleOptions(rows, prefix, resp.hasMore ? " (older: page+1)" : "");
+            resultText = options[0].text;
+            reads.push({ index: _asstTurns.length + 1 - runStart, options });
+            assistantRecordWorking("Price history · " + mkt, rows.slice(-8));
+          } else {
+            resultText = "CANDLES: none — check marketId (see Available markets) and intervalMs.";
+          }
           assistantSetStep("Read " + rows.length + " candle" + (rows.length === 1 ? "" : "s") + " · " + mkt);
         } catch (e) {
           const raw = e.message || String(e);

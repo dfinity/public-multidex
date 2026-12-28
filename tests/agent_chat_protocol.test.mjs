@@ -227,6 +227,167 @@ test("5. compaction under the byte cap: oldest tool results elided first, every 
   check("the newest user turn survives the trim", last.includes("more events 3"));
 });
 
+test("5b. a fresh SOL-ICPUSD book survives a large schema and a repeat query (#134)", async () => {
+  fresh();
+  // A full schema leaves less space than the per-result clamp. Each read
+  // fits that clamp alone but used to be wholly replaced by ELIDED.
+  appState.actor.schema = async () => JSON.stringify({ entities: [
+    { name: "order", fields: Array.from({ length: 800 }, (_, i) => ({ name: "attribute" + i })) },
+  ] });
+  let n = 0;
+  S.execute = () => {
+    n++;
+    return { rows: Array.from({ length: 48 }, (_, i) => [
+      { name: "market", value: { text: "SOL-ICPUSD" } },
+      { name: "id", value: { nat: BigInt(n * 100 + i) } },
+      { name: "price", value: { nat: 12000000000n } },
+      { name: "memo", value: { text: "€".repeat(65) } },
+    ]), hasMore: true, degraded: [] };
+  };
+  for (const question of ["show SOL-ICPUSD open orders", "yes, refresh the book"]) {
+    S.replies.push(QUERY, reply("book"));
+    await submit(question);
+    const p = lastPrompt();
+    const latest = p.slice(p.lastIndexOf("TOOL: QUERY RESULT: "));
+    const m = /TOOL: QUERY RESULT: <<<data ([0-9a-z]{8})>>>\n(\[.*\]) \(first \d+ of 48 rows .*\(truncated\)\n<<<end-data \1>>>/.exec(latest);
+    check("current question and complete fenced rows reach the model", p.includes(question) && !!m, p.slice(-250));
+    const rows = JSON.parse(m[2]);
+    check("the first row belongs to this read", rows[0].market === "SOL-ICPUSD" && rows[0].id === n * 100);
+    check("compaction keeps the request inside the UTF-8 budget", utf8(p) <= 30000);
+  }
+});
+
+test("5c. a single oversized order returns guidance instead of broken JSON", async () => {
+  fresh();
+  S.execute = () => ({ rows: [[{ name: "memo", value: { text: "€".repeat(20000) } }]], hasMore: false, degraded: [] });
+  S.replies.push(QUERY, reply("narrower"));
+  await submit("show orders");
+  check("a single huge row gets a fenced request for fewer fields", /TOOL: QUERY RESULT: <<<data [0-9a-z]{8}>>>\n.*select fewer fields.*\n<<<end-data /.test(lastPrompt()));
+  check("no incomplete row is sent", !lastPrompt().includes("€€") && utf8(lastPrompt()) <= 30000);
+});
+
+test("5d. a narrow budget never separates oversized-row guidance from its question", async () => {
+  const question = "show my SOL-ICPUSD orders";
+  // Measure the actual framing, including both random data markers, so
+  // changes to the system prompt don't move these boundary cases.
+  fresh();
+  S.execute = () => ({ rows: [], hasMore: false, degraded: [] });
+  S.replies.push(QUERY, reply("empty"));
+  await submit(question);
+  const frame = utf8(lastPrompt()) - utf8("[]");
+  for (const room of [100, 0]) {
+    fresh();
+    const padding = "x".repeat(30000 - frame - room - utf8("order()"));
+    appState.actor.schema = async () => JSON.stringify({ entities: [{ name: "order", fields: [{ name: padding }] }] });
+    S.execute = () => ({ rows: [[{ name: "memo", value: { text: "€".repeat(500) } }]], hasMore: true, degraded: [] });
+    S.replies.push(QUERY, reply("narrower"));
+    await submit(question);
+    check("every prompt keeps the question and fits the byte cap", S.prompts.every((p) => p.includes("USER: " + question) && utf8(p) <= 30000));
+    if (room) {
+      check("compact guidance and the truncation notice fit together", S.prompts.length === 2 && /select fewer fields.*\(truncated\)/i.test(lastPrompt()));
+    } else {
+      check("no outcall when even the guidance cannot fit", S.prompts.length === 1 && /narrower|fewer fields/i.test(rendered()));
+      await submit("help");
+      check("the oversized exchange cannot block the next question", S.prompts.length === 2 && lastPrompt().includes("USER: help") && utf8(lastPrompt()) <= 30000);
+    }
+  }
+});
+
+// Each read fits the per-result limit alone. With a larger schema the
+// model needs fewer rows to leave space for the rest of the exchange.
+function wideBook(schemaBytes = 6000) {
+  fresh();
+  let id = 500;
+  appState.actor.schema = async () => JSON.stringify({ entities: [{ name: "order", fields: [{ name: "x".repeat(schemaBytes) }] }] });
+  S.execute = () => ({ rows: Array.from({ length: 48 }, () => [
+    { name: "id", value: { nat: BigInt(id++) } },
+    { name: "memo", value: { text: "€".repeat(85) } },
+  ]), hasMore: true, degraded: ["offline"] });
+}
+
+test("5e. a venue lookup after a large query keeps the latest book and the guide together", async () => {
+  wideBook(3300);
+  const question = "estimate slippage on SOL-ICPUSD";
+  S.replies.push(QUERY, { ok: '{"type":"venue"}' }, reply("estimated"));
+  await submit(question);
+  const p = lastPrompt();
+  const result = /TOOL: QUERY RESULT: <<<data ([0-9a-z]{8})>>>\n(\[.*\]) .*\(truncated\).*unreachable.*\n<<<end-data \1>>>/.exec(p);
+  check("the latest question, query and subsequent venue guide survive compaction", S.prompts.length === 3 && p.includes(question) && p.includes(QUERY.ok) && p.includes("TOOL: VENUE GUIDE"));
+  const rows = result && JSON.parse(result[2]);
+  check("the model gets fewer complete fenced rows with both notices", rows && rows[0].id === 500 && rows.length < 48, p.slice(-200));
+  check("all requests stay within the UTF-8 limit", S.prompts.every((prompt) => utf8(prompt) <= 30000));
+});
+
+test("5f. a verification read keeps the approved action and its outcome", async () => {
+  wideBook();
+  const order = act("placeMarketOrder", { marketId: "ICP-ICPUSD", side: "buy", quantity: 1, maxSlippage: 0.05 });
+  S.replies.push(order, QUERY, reply("verified"));
+  fire("buy 1 ICP and check my orders");
+  await waitFor(() => cards().length === 1, "the order card");
+  cards()[0].querySelector(".asst-btn-confirm").onclick();
+  await waitFor(() => !el("asst-send").disabled, "the verification read");
+  const p = lastPrompt();
+  check("the action ran once and the model sees its outcome before the verification rows",
+    S.orderCalls === 1 && S.prompts.length === 3 && p.includes(order.ok) && /ACTION RESULT: .*\nOK — order STAGED[\s\S]*VERIFY NOW:[\s\S]*QUERY RESULT:[\s\S]*"id":500/.test(p));
+  check("the verification fits", utf8(p) <= 30000);
+});
+
+test("5g. multiple reads in one answer share the available space", async () => {
+  wideBook();
+  S.replies.push(QUERY, QUERY, reply("compared"));
+  await submit("compare two snapshots of my orders");
+  const tables = [...lastPrompt().matchAll(/TOOL: QUERY RESULT: <<<data ([0-9a-z]{8})>>>\n(\[.*\]) .*\n<<<end-data \1>>>/g)];
+  check("both snapshots reach the model with complete rows", tables.length === 2 && JSON.parse(tables[0][2])[0].id === 500 && JSON.parse(tables[1][2])[0].id === 548);
+  check("every read fits the byte budget", S.prompts.every((p) => utf8(p) <= 30000));
+});
+
+test("5h. a short confirmation keeps the request and clarification behind it", async () => {
+  wideBook();
+  S.replies.push(reply("old reply"), reply("Read the SOL-ICPUSD book now?"), QUERY, reply("fresh"));
+  await submit("old topic " + "x".repeat(7000));
+  await submit("how much SOL can I sell at the best bid?");
+  await submit("yes");
+  const p = lastPrompt();
+  check("the model sees what yes refers to and the current book", p.includes("how much SOL") && p.includes("Read the SOL-ICPUSD book now?") && p.includes("USER: yes") && p.includes('"id":500'));
+  check("the compacted clarification fits", utf8(p) <= 30000);
+});
+
+test("5i. a larger refresh takes precedence over a stale single row", async () => {
+  fresh();
+  let read = 0;
+  S.execute = () => ({ rows: [[{ name: "memo", value: { text: ++read === 1
+    ? "stale-" + "a".repeat(14000) : "fresh-" + "b".repeat(15000) } }]], hasMore: false, degraded: [] });
+  S.replies.push(QUERY, QUERY, reply("refreshed"));
+  await submit("refresh my book twice");
+  check("the latest complete row wins when both cannot fit", S.prompts.length === 3 && lastPrompt().includes("fresh-b") && !lastPrompt().includes("stale-a") && utf8(lastPrompt()) <= 30000);
+});
+
+test("5j. a large previous topic cannot displace a complete fresh row", async () => {
+  fresh();
+  appState.actor.schema = async () => JSON.stringify({ entities: [{ name: "order", fields: [{ name: "x".repeat(6000) }] }] });
+  S.execute = () => ({ rows: [[{ name: "memo", value: { text: "fresh-" + "€".repeat(1800) } }]], hasMore: false, degraded: [] });
+  S.replies.push(reply("old reply"), QUERY, reply("read"));
+  await submit("old topic " + "x".repeat(8000));
+  await submit("show SOL orders");
+  check("history gives way before the last fresh row", S.prompts.length === 3 && lastPrompt().includes("show SOL orders") && lastPrompt().includes("fresh-€") && utf8(lastPrompt()) <= 30000);
+});
+
+test("5k. multiple candle pages leave room for an answer", async () => {
+  fresh();
+  appState.actor.schema = async () => JSON.stringify({ entities: [{ name: "order", fields: [{ name: "x".repeat(6500) }] }] });
+  appState.actor.getCandles = async (_market, _iv, page) => ({
+    candles: Array.from({ length: 48 }, (_, i) => ({
+      time: BigInt(i) * 3600000000000n, open: 101.23, high: 103.45, low: 100.01, close: 102.34, volume: page * 100 + i,
+    })), hasMore: true,
+  });
+  for (let page = 0; page < 4; page++) S.replies.push({ ok: JSON.stringify({ type: "candles", marketId: "SOL-ICPUSD", page }) });
+  S.replies.push(reply("price history read"));
+  await submit("compare four pages of SOL price history");
+  const pages = [...lastPrompt().matchAll(/TOOL: CANDLES SOL-ICPUSD .*?page (\d+).*?<<<data ([0-9a-z]{8})>>>\n(\[.*\])\n<<<end-data \2>>>.*\(older: page\+1\)/g)];
+  check("each page retains its newest complete candle and pagination hint", pages.length === 4 && pages.every((m, i) => Number(m[1]) === i && JSON.parse(m[3]).at(-1).v === i * 100 + 47));
+  check("the final answer is reached under the cap", S.prompts.length === 5 && /price history read/.test(rendered()) && S.prompts.every((p) => utf8(p) <= 30000));
+});
+
 test("6. the dangling-turn pop: a first-call transport failure pops the user turn and refills the composer", async () => {
   fresh();
   const outage = { err: "outcall: Reject text: canister http outcall timed out" };
