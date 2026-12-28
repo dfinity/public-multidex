@@ -986,57 +986,92 @@ function queryTurn(text) {
   return { role: "tool", text: "QUERY RESULT: " + ASST_FENCE.wrap(text) };
 }
 
-// Fit whole rows and all notices, including the fallback for a single wide
-// row. A null result means even the guidance cannot fit alongside the query.
-function assistantQueryResult(objs, notes, room = ASSIST_MAX_RESULT_BYTES) {
+// Smaller versions of the same read, each with complete rows and notices.
+// Only the largest fitting version goes into the transcript. The alternatives
+// live for one run so a later tool call can share the budget with this read.
+function queryOptions(objs, notes) {
+  const options = [];
+  function offer(text, hint = false) {
+    const bytes = utf8Bytes(text);
+    if (bytes <= ASSIST_MAX_RESULT_BYTES && (!options.length || bytes < options.at(-1).bytes)) {
+      options.push({ text, bytes, hint });
+    }
+  }
   let fed = objs.slice(0, ASSIST_MAX_RESULT_ROWS);
   for (;;) {
     const capNote = fed.length < objs.length
       ? " (first " + fed.length + " of " + objs.length + " rows — narrow the query: select fewer fields, a tighter where, or a server-side aggregate (groupBy + aggregate count/sum) instead of pulling rows)"
       : "";
-    const result = asstJson(fed) + capNote + notes;
-    if (utf8Bytes(result) <= room) return result;
-    // Never cut through a JSON row. The full read remains in Workings.
-    if (fed.length <= 1) {
-      const hint = "Result too large. Please select fewer fields." + notes;
-      return utf8Bytes(hint) <= room ? hint : null;
-    }
+    offer(asstJson(fed) + capNote + notes);
+    if (fed.length <= 1) break;
     fed = fed.slice(0, Math.ceil(fed.length / 2));
   }
+  offer("Result too large. Please select fewer fields." + notes, true);
+  return options;
 }
 
-function assistantFullPrompt(schemaText, question, read) {
+function assistantFullPrompt(schemaText, runStart, reads) {
   const sys = assistantSystemPromptCached(schemaText);
-  const render = (turns) => renderPrompt(sys, turns);
-  const turns = _asstTurns.slice();
-  let prompt = render(turns);
+  let history = _asstTurns.slice(0, runStart);
+  const current = _asstTurns.slice(runStart);
+  const render = () => renderPrompt(sys, history.concat(current));
+  let prompt = render();
   if (utf8Bytes(prompt) <= ASSIST_PROMPT_BUDGET) return prompt;
 
-  // Keep the question, latest successful query and any subsequent calls
-  // together. A venue lookup, for example, still needs the book it explains.
-  // Only compact this request, never the transcript or the Workings table.
-  const keepFrom = read ? read.index : Math.max(turns.indexOf(question), turns.length - 2);
+  // Trim older tool output first. Never elide a confirmation outcome or
+  // drop a request while leaving the action it led to in the prompt.
   const ELIDED = "(older tool output elided to fit the prompt — re-run the query if needed)";
-  for (let i = 0; i < keepFrom; i++) {
-    if (turns[i].role !== "tool" || turns[i].text.length <= ELIDED.length) continue;
-    turns[i] = { role: "tool", text: ELIDED };
-    prompt = render(turns);
+  const isVerdict = (t) => t.text.startsWith("ACTION RESULT:")
+    || t.text === ASST_DECLINED_RESULT || t.text === ASST_PENDING_LOST_TOOL;
+  for (let i = 0; i < history.length; i++) {
+    const t = history[i];
+    if (t.role !== "tool" || t.text.length <= ELIDED.length || isVerdict(t)) continue;
+    history[i] = { role: "tool", text: ELIDED };
+    prompt = render();
     if (utf8Bytes(prompt) <= ASSIST_PROMPT_BUDGET) return prompt;
   }
 
-  if (read) {
-    // Budget the actual wire format, including both data markers, the
-    // schemas and any later tool results, before re-fitting the rows.
-    const later = turns.slice(read.index + 2);
-    const frame = (text) => render([question, turns[read.index], queryTurn(text), ...later]);
-    const room = Math.min(ASSIST_MAX_RESULT_BYTES, ASSIST_PROMPT_BUDGET - utf8Bytes(frame("")));
-    const result = assistantQueryResult(read.rows, read.notes, room);
-    if (result === null) return null;
-    prompt = frame(result);
-  } else {
-    prompt = render(turns.filter((t, i) => t === question || i >= keepFrom));
+  // Drop whole exchanges, keeping the one a short follow-up like "yes"
+  // refers to. All steps of the current request stay together.
+  for (;;) {
+    const next = history.findIndex((t, i) => i > 0 && t.role === "user");
+    if (next < 0) break;
+    history.splice(0, next);
+    prompt = render();
+    if (utf8Bytes(prompt) <= ASSIST_PROMPT_BUDGET) return prompt;
   }
-  return utf8Bytes(prompt) <= ASSIST_PROMPT_BUDGET ? prompt : null;
+
+  // Keep the previous question, answer and any action/verdict pairs.
+  // Remove earlier read calls together with their results.
+  history = history.filter((t, i) => {
+    if (t.role === "tool") return isVerdict(t);
+    if (t.role === "assistant" && history[i + 1]?.role === "tool") return isVerdict(history[i + 1]);
+    return true;
+  });
+
+  // Only omit the previous exchange if even the smallest current
+  // results won't fit alongside it. Refit from the original rows.
+  return fitCurrentReads(sys, history, current, reads)
+    ?? (history.length ? fitCurrentReads(sys, [], current, reads) : null);
+}
+
+function fitCurrentReads(sys, history, current, reads) {
+  // Shrink the largest read first. Keep rows from every read whenever
+  // possible before falling back to guidance. Measure the full wire text,
+  // including schemas and fences, without changing the saved transcript.
+  const turns = current.slice();
+  const choices = reads.map(({ index, options }) => ({ index, options: options.slice() }));
+  let prompt = renderPrompt(sys, history.concat(turns));
+  while (utf8Bytes(prompt) > ASSIST_PROMPT_BUDGET) {
+    const smaller = choices.filter((r) => r.options.length > 1)
+      .sort((a, b) => b.options[0].bytes - a.options[0].bytes);
+    const read = smaller.find((r) => !r.options[1].hint) || smaller[0];
+    if (!read) return null;
+    read.options.shift();
+    turns[read.index] = queryTurn(read.options[0].text);
+    prompt = renderPrompt(sys, history.concat(turns));
+  }
+  return prompt;
 }
 
 // Extract the first JSON object from the model's text (tolerates ``` fences / prose).
@@ -1542,8 +1577,8 @@ async function assistantRun() {
   // `landed` — whether any assistant/tool turn of THIS run reached the
   // transcript; a transport failure before that is the dangling-turn case.
   let landed = false;
-  const question = _asstTurns.at(-1);
-  let latestRead = null;   // retain rows for re-fitting only during this run
+  const runStart = _asstTurns.length - 1;   // this user question
+  const reads = [];
   let budget = ASSIST_MAX_STEPS;
   let finished = false;   // a final reply (or a terminal failure) rendered
   try {
@@ -1560,7 +1595,7 @@ async function assistantRun() {
     }
     for (let step = 0; step < budget; step++) {
       if (step > 0) assistantSetStep("Thinking…");
-      const prompt = assistantFullPrompt(_oqlSchema, question, latestRead);
+      const prompt = assistantFullPrompt(_oqlSchema, runStart, reads);
       if (prompt === null) {
         assistantAddNote("The question and results are too large to send together. Try a shorter question or select fewer fields.");
         if (!landed) assistantPopDanglingTurn();
@@ -1672,8 +1707,10 @@ async function assistantRun() {
             ? " (WARNING: " + res.degraded.length + " archive segment(s) unreachable — rows may be incomplete)"
             : "";
           const notes = (res.hasMore ? " (truncated)" : "") + degradedNote;
-          resultText = assistantQueryResult(objs, notes);
-          latestRead = { index: _asstTurns.length, rows: objs, notes };
+          const options = queryOptions(objs, notes);
+          resultText = options[0].text;
+          // The assistant's query precedes the tool result in the transcript.
+          reads.push({ index: _asstTurns.length + 1 - runStart, options });
           assistantSetStep("Queried " + (obj.oql && obj.oql.start ? obj.oql.start : qcan) + ": " + objs.length + " row" + (objs.length === 1 ? "" : "s"));
         } catch (e) {
           const raw = e.message || String(e);

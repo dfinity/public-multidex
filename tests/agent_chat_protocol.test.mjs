@@ -287,18 +287,27 @@ test("5d. a narrow budget never separates oversized-row guidance from its questi
       check("compact guidance and the truncation notice fit together", S.prompts.length === 2 && /select fewer fields.*\(truncated\)/i.test(lastPrompt()));
     } else {
       check("no outcall when even the guidance cannot fit", S.prompts.length === 1 && /narrower|fewer fields/i.test(rendered()));
+      await submit("help");
+      check("the oversized exchange cannot block the next question", S.prompts.length === 2 && lastPrompt().includes("USER: help") && utf8(lastPrompt()) <= 30000);
     }
   }
 });
 
-test("5e. a venue lookup after a large query keeps the latest book and the guide together", async () => {
+// Each read fits the per-result limit alone. With a larger schema the
+// model needs fewer rows to leave space for the rest of the exchange.
+function wideBook(schemaBytes = 6000) {
   fresh();
-  const question = "estimate slippage on SOL-ICPUSD";
-  appState.actor.schema = async () => JSON.stringify({ entities: [{ name: "order", fields: [{ name: "x".repeat(3300) }] }] });
-  S.execute = () => ({ rows: Array.from({ length: 48 }, (_, i) => [
-    { name: "id", value: { nat: BigInt(500 + i) } },
+  let id = 500;
+  appState.actor.schema = async () => JSON.stringify({ entities: [{ name: "order", fields: [{ name: "x".repeat(schemaBytes) }] }] });
+  S.execute = () => ({ rows: Array.from({ length: 48 }, () => [
+    { name: "id", value: { nat: BigInt(id++) } },
     { name: "memo", value: { text: "€".repeat(85) } },
   ]), hasMore: true, degraded: ["offline"] });
+}
+
+test("5e. a venue lookup after a large query keeps the latest book and the guide together", async () => {
+  wideBook(3300);
+  const question = "estimate slippage on SOL-ICPUSD";
   S.replies.push(QUERY, { ok: '{"type":"venue"}' }, reply("estimated"));
   await submit(question);
   const p = lastPrompt();
@@ -307,6 +316,40 @@ test("5e. a venue lookup after a large query keeps the latest book and the guide
   const rows = result && JSON.parse(result[2]);
   check("the model gets fewer complete fenced rows with both notices", rows && rows[0].id === 500 && rows.length < 48, p.slice(-200));
   check("all requests stay within the UTF-8 limit", S.prompts.every((prompt) => utf8(prompt) <= 30000));
+});
+
+test("5f. a verification read keeps the approved action and its outcome", async () => {
+  wideBook();
+  const order = act("placeMarketOrder", { marketId: "ICP-ICPUSD", side: "buy", quantity: 1, maxSlippage: 0.05 });
+  S.replies.push(order, QUERY, reply("verified"));
+  fire("buy 1 ICP and check my orders");
+  await waitFor(() => cards().length === 1, "the order card");
+  cards()[0].querySelector(".asst-btn-confirm").onclick();
+  await waitFor(() => !el("asst-send").disabled, "the verification read");
+  const p = lastPrompt();
+  check("the action ran once and the model sees its outcome before the verification rows",
+    S.orderCalls === 1 && S.prompts.length === 3 && p.includes(order.ok) && /ACTION RESULT: .*\nOK — order STAGED[\s\S]*VERIFY NOW:[\s\S]*QUERY RESULT:[\s\S]*"id":500/.test(p));
+  check("the verification fits", utf8(p) <= 30000);
+});
+
+test("5g. multiple reads in one answer share the available space", async () => {
+  wideBook();
+  S.replies.push(QUERY, QUERY, reply("compared"));
+  await submit("compare two snapshots of my orders");
+  const tables = [...lastPrompt().matchAll(/TOOL: QUERY RESULT: <<<data ([0-9a-z]{8})>>>\n(\[.*\]) .*\n<<<end-data \1>>>/g)];
+  check("both snapshots reach the model with complete rows", tables.length === 2 && JSON.parse(tables[0][2])[0].id === 500 && JSON.parse(tables[1][2])[0].id === 548);
+  check("every read fits the byte budget", S.prompts.every((p) => utf8(p) <= 30000));
+});
+
+test("5h. a short confirmation keeps the request and clarification behind it", async () => {
+  wideBook();
+  S.replies.push(reply("old reply"), reply("Read the SOL-ICPUSD book now?"), QUERY, reply("fresh"));
+  await submit("old topic " + "x".repeat(7000));
+  await submit("how much SOL can I sell at the best bid?");
+  await submit("yes");
+  const p = lastPrompt();
+  check("the model sees what yes refers to and the current book", p.includes("how much SOL") && p.includes("Read the SOL-ICPUSD book now?") && p.includes("USER: yes") && p.includes('"id":500'));
+  check("the compacted clarification fits", utf8(p) <= 30000);
 });
 
 test("6. the dangling-turn pop: a first-call transport failure pops the user turn and refills the composer", async () => {
