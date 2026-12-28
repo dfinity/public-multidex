@@ -982,14 +982,9 @@ function renderPrompt(sys, turns) {
     + "\n\nASSISTANT (one JSON object only):";
 }
 
-function queryTurn(text) {
-  return { role: "tool", text: "QUERY RESULT: " + ASST_FENCE.wrap(text) };
-}
-
-// Smaller versions of the same read, each with complete rows and notices.
-// Only the largest fitting version goes into the transcript. The alternatives
-// live for one run so a later tool call can share the budget with this read.
-function queryOptions(objs, notes) {
+// Build successively smaller whole-row versions, including each tool's
+// data markers and notices. Only the largest goes into the transcript.
+function rowOptions(count, format, hint) {
   const options = [];
   function offer(text, hint = false) {
     const bytes = utf8Bytes(text);
@@ -997,17 +992,31 @@ function queryOptions(objs, notes) {
       options.push({ text, bytes, hint });
     }
   }
-  let fed = objs.slice(0, ASSIST_MAX_RESULT_ROWS);
-  for (;;) {
+  for (let n = Math.min(count, ASSIST_MAX_RESULT_ROWS); ; n = Math.ceil(n / 2)) {
+    offer(format(n));
+    if (n <= 1) break;
+  }
+  offer(hint, true);
+  return options;
+}
+
+function queryOptions(objs, notes) {
+  const wrap = (text) => "QUERY RESULT: " + ASST_FENCE.wrap(text + notes);
+  return rowOptions(objs.length, (n) => {
+    const fed = objs.slice(0, n);
     const capNote = fed.length < objs.length
       ? " (first " + fed.length + " of " + objs.length + " rows — narrow the query: select fewer fields, a tighter where, or a server-side aggregate (groupBy + aggregate count/sum) instead of pulling rows)"
       : "";
-    offer(asstJson(fed) + capNote + notes);
-    if (fed.length <= 1) break;
-    fed = fed.slice(0, Math.ceil(fed.length / 2));
-  }
-  offer("Result too large. Please select fewer fields." + notes, true);
-  return options;
+    return wrap(asstJson(fed) + capNote);
+  }, wrap("Result too large. Please select fewer fields."));
+}
+
+function candleOptions(candles, prefix, more) {
+  return rowOptions(candles.length, (n) => {
+    const rows = candles.slice(-n);
+    const note = n < candles.length ? " (last " + n + " of " + candles.length + " candles)" : "";
+    return prefix + ASST_FENCE.wrap(asstJson(rows)) + note + more;
+  }, "CANDLES: page too large. Request a shorter period." + more);
 }
 
 function assistantFullPrompt(schemaText, runStart, reads) {
@@ -1049,29 +1058,53 @@ function assistantFullPrompt(schemaText, runStart, reads) {
     return true;
   });
 
-  // Only omit the previous exchange if even the smallest current
-  // results won't fit alongside it. Refit from the original rows.
-  return fitCurrentReads(sys, history, current, reads)
-    ?? (history.length ? fitCurrentReads(sys, [], current, reads) : null);
+  return fitCurrentReads(sys, history, current, reads);
 }
 
 function fitCurrentReads(sys, history, current, reads) {
-  // Shrink the largest read first. Keep rows from every read whenever
-  // possible before falling back to guidance. Measure the full wire text,
-  // including schemas and fences, without changing the saved transcript.
+  // Reserve one whole row per read alongside all current calls, action
+  // outcomes and their verification steps. Only then fit prior context.
   const turns = current.slice();
-  const choices = reads.map(({ index, options }) => ({ index, options: options.slice() }));
-  let prompt = renderPrompt(sys, history.concat(turns));
-  while (utf8Bytes(prompt) > ASSIST_PROMPT_BUDGET) {
-    const smaller = choices.filter((r) => r.options.length > 1)
-      .sort((a, b) => b.options[0].bytes - a.options[0].bytes);
-    const read = smaller.find((r) => !r.options[1].hint) || smaller[0];
-    if (!read) return null;
-    read.options.shift();
-    turns[read.index] = queryTurn(read.options[0].text);
-    prompt = renderPrompt(sys, history.concat(turns));
+  const choices = reads.map(({ index, options }) => {
+    let at = options.length - 1;
+    if (at > 0 && options[at].hint) at--;
+    turns[index] = { role: "tool", text: options[at].text };
+    return { index, options, at };
+  });
+  const minimum = utf8Bytes(renderPrompt(sys, turns));
+  const historyBytes = utf8Bytes(renderPrompt(sys, history.concat(turns))) - minimum;
+  let room = ASSIST_PROMPT_BUDGET - minimum;
+  function select(read, at) {
+    room += read.options[read.at].bytes - read.options[at].bytes;
+    read.at = at;
+    turns[read.index] = { role: "tool", text: read.options[at].text };
   }
-  return prompt;
+  // When two single rows cannot coexist, give up the older one first.
+  // A refresh or verification must win over a stale snapshot.
+  for (const read of choices) {
+    if (room >= 0) break;
+    if (read.at + 1 < read.options.length) select(read, read.at + 1);
+  }
+  if (room < 0) return null;
+
+  if (historyBytes <= room) room -= historyBytes;
+  else history = [];
+
+  // Share spare space across tables, giving newer results first choice
+  // in each round. Each step adds only complete rows on the wire.
+  choices.reverse();
+  let grew;
+  do {
+    grew = false;
+    for (const read of choices) {
+      const { options, at } = read;
+      if (at > 0 && options[at - 1].bytes - options[at].bytes <= room) {
+        select(read, at - 1);
+        grew = true;
+      }
+    }
+  } while (grew);
+  return renderPrompt(sys, history.concat(turns));
 }
 
 // Extract the first JSON object from the model's text (tolerates ``` fences / prose).
@@ -1714,7 +1747,7 @@ async function assistantRun() {
           assistantSetStep("Queried " + (obj.oql && obj.oql.start ? obj.oql.start : qcan) + ": " + objs.length + " row" + (objs.length === 1 ? "" : "s"));
         } catch (e) {
           const raw = e.message || String(e);
-          resultText = "QUERY ERROR (trap = fix query): " + raw;
+          resultText = "QUERY RESULT: " + ASST_FENCE.wrap("QUERY ERROR (trap = fix query): " + raw);
           // The failed query + trace go into the workings, not the chat — the
           // agent adjusts and its eventual answer is what the user sees.
           assistantRecordWorkingError("Query failed — adjusting", "[" + qcan + "] " + oql + "\n\n" + raw);
@@ -1722,7 +1755,7 @@ async function assistantRun() {
         }
         if (stale()) return;   // the read may have rejected after a sign-out
         _asstTurns.push({ role: "assistant", text: query });
-        _asstTurns.push(queryTurn(resultText));
+        _asstTurns.push({ role: "tool", text: resultText });
         landed = true;
         continue;
       }
@@ -1792,11 +1825,15 @@ async function assistantRun() {
             o: Number(c.open), h: Number(c.high), l: Number(c.low), c: Number(c.close),
             v: Number(c.volume),
           }));
-          resultText = rows.length
-            ? "CANDLES " + mkt + " @" + iv + "ms page " + page + " (oldest→newest; t=UTC; o/h/l/c ALREADY human units; v=0 means no trades — price tracked the oracle): "
-              + ASST_FENCE.wrap(asstJson(rows)) + (resp.hasMore ? " (older: page+1)" : "")
-            : "CANDLES: none — check marketId (see Available markets) and intervalMs.";
-          if (rows.length) assistantRecordWorking("Price history · " + mkt, rows.slice(-8));
+          if (rows.length) {
+            const prefix = "CANDLES " + mkt + " @" + iv + "ms page " + page + " (oldest→newest; t=UTC; o/h/l/c ALREADY human units; v=0 means no trades — price tracked the oracle): ";
+            const options = candleOptions(rows, prefix, resp.hasMore ? " (older: page+1)" : "");
+            resultText = options[0].text;
+            reads.push({ index: _asstTurns.length + 1 - runStart, options });
+            assistantRecordWorking("Price history · " + mkt, rows.slice(-8));
+          } else {
+            resultText = "CANDLES: none — check marketId (see Available markets) and intervalMs.";
+          }
           assistantSetStep("Read " + rows.length + " candle" + (rows.length === 1 ? "" : "s") + " · " + mkt);
         } catch (e) {
           const raw = e.message || String(e);

@@ -352,6 +352,42 @@ test("5h. a short confirmation keeps the request and clarification behind it", a
   check("the compacted clarification fits", utf8(p) <= 30000);
 });
 
+test("5i. a larger refresh takes precedence over a stale single row", async () => {
+  fresh();
+  let read = 0;
+  S.execute = () => ({ rows: [[{ name: "memo", value: { text: ++read === 1
+    ? "stale-" + "a".repeat(14000) : "fresh-" + "b".repeat(15000) } }]], hasMore: false, degraded: [] });
+  S.replies.push(QUERY, QUERY, reply("refreshed"));
+  await submit("refresh my book twice");
+  check("the latest complete row wins when both cannot fit", S.prompts.length === 3 && lastPrompt().includes("fresh-b") && !lastPrompt().includes("stale-a") && utf8(lastPrompt()) <= 30000);
+});
+
+test("5j. a large previous topic cannot displace a complete fresh row", async () => {
+  fresh();
+  appState.actor.schema = async () => JSON.stringify({ entities: [{ name: "order", fields: [{ name: "x".repeat(6000) }] }] });
+  S.execute = () => ({ rows: [[{ name: "memo", value: { text: "fresh-" + "€".repeat(1800) } }]], hasMore: false, degraded: [] });
+  S.replies.push(reply("old reply"), QUERY, reply("read"));
+  await submit("old topic " + "x".repeat(8000));
+  await submit("show SOL orders");
+  check("history gives way before the last fresh row", S.prompts.length === 3 && lastPrompt().includes("show SOL orders") && lastPrompt().includes("fresh-€") && utf8(lastPrompt()) <= 30000);
+});
+
+test("5k. multiple candle pages leave room for an answer", async () => {
+  fresh();
+  appState.actor.schema = async () => JSON.stringify({ entities: [{ name: "order", fields: [{ name: "x".repeat(6500) }] }] });
+  appState.actor.getCandles = async (_market, _iv, page) => ({
+    candles: Array.from({ length: 48 }, (_, i) => ({
+      time: BigInt(i) * 3600000000000n, open: 101.23, high: 103.45, low: 100.01, close: 102.34, volume: page * 100 + i,
+    })), hasMore: true,
+  });
+  for (let page = 0; page < 4; page++) S.replies.push({ ok: JSON.stringify({ type: "candles", marketId: "SOL-ICPUSD", page }) });
+  S.replies.push(reply("price history read"));
+  await submit("compare four pages of SOL price history");
+  const pages = [...lastPrompt().matchAll(/TOOL: CANDLES SOL-ICPUSD .*?page (\d+).*?<<<data ([0-9a-z]{8})>>>\n(\[.*\])\n<<<end-data \2>>>.*\(older: page\+1\)/g)];
+  check("each page retains its newest complete candle and pagination hint", pages.length === 4 && pages.every((m, i) => Number(m[1]) === i && JSON.parse(m[3]).at(-1).v === i * 100 + 47));
+  check("the final answer is reached under the cap", S.prompts.length === 5 && /price history read/.test(rendered()) && S.prompts.every((p) => utf8(p) <= 30000));
+});
+
 test("6. the dangling-turn pop: a first-call transport failure pops the user turn and refills the composer", async () => {
   fresh();
   const outage = { err: "outcall: Reject text: canister http outcall timed out" };
