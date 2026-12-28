@@ -98,11 +98,11 @@ const ASSIST_VERIFY_STEPS = 2;
 // AI_MAX_PROMPT_BYTES (32,768 — GHSA-c6g7), so ONE oversized OQL read used to
 // wedge the assistant for the rest of the page load: every later prompt
 // carried the giant tool turn and was refused. Rows fed back to the model are
-// capped like the candles tool's 48 (plus a character clamp for wide rows —
+// capped like the candles tool's 48 (plus a byte clamp for wide rows —
 // the full rows still reach the user via the Workings dialog), and
 // assistantFullPrompt trims what it sends so the rebuilt prompt always fits.
 const ASSIST_MAX_RESULT_ROWS = 48;      // mirrors the candles feed-back cap
-const ASSIST_MAX_RESULT_CHARS = 16000;  // one tool turn's serialisation clamp
+const ASSIST_MAX_RESULT_BYTES = 16000;  // one tool turn's serialisation clamp
 const ASSIST_PROMPT_BUDGET = 30000;     // UTF-8 BYTES — < backend AI_MAX_PROMPT_BYTES (32768)
 // The system prefix is budgeted (task 1793497427: the long-form venue prose
 // rides the venue READ tool, every block keeps its load-bearing sentences,
@@ -974,11 +974,39 @@ function assistantSystemPromptCached(schemaText) {
   return text;
 }
 
-function assistantFullPrompt(schemaText) {
-  const sys = assistantSystemPromptCached(schemaText);
-  const render = (turns) => sys + "\n\n=== CONVERSATION ===\n"
+const utf8Bytes = (s) => new TextEncoder().encode(s).length;
+
+function renderPrompt(sys, turns) {
+  return sys + "\n\n=== CONVERSATION ===\n"
     + turns.map((t) => t.role.toUpperCase() + ": " + t.text).join("\n\n")
     + "\n\nASSISTANT (one JSON object only):";
+}
+
+// Reserve the question, query and both data markers before fitting the
+// rows. The live schemas and market list can leave much less than 16 kB.
+function assistantQueryResult(objs, query, notes) {
+  const frame = renderPrompt(assistantSystemPromptCached(_oqlSchema), [
+    { role: "user", text: asstLastUserText() },
+    { role: "assistant", text: query },
+    { role: "tool", text: "QUERY RESULT: " + ASST_FENCE.wrap("") },
+  ]);
+  const room = Math.min(ASSIST_MAX_RESULT_BYTES, ASSIST_PROMPT_BUDGET - utf8Bytes(frame));
+  let fed = objs.slice(0, ASSIST_MAX_RESULT_ROWS);
+  for (;;) {
+    const capNote = fed.length < objs.length
+      ? " (first " + fed.length + " of " + objs.length + " rows — narrow the query: select fewer fields, a tighter where, or a server-side aggregate (groupBy + aggregate count/sum) instead of pulling rows)"
+      : "";
+    const result = asstJson(fed) + capNote + notes;
+    if (utf8Bytes(result) <= room) return result;
+    // Never cut through a JSON row. The full read remains in Workings.
+    if (fed.length <= 1) return "Query returned " + objs.length + " rows but the result is too large for this prompt. Please select fewer fields." + notes;
+    fed = fed.slice(0, Math.ceil(fed.length / 2));
+  }
+}
+
+function assistantFullPrompt(schemaText) {
+  const sys = assistantSystemPromptCached(schemaText);
+  const render = (turns) => renderPrompt(sys, turns);
   let turns = _asstTurns.slice();
   let prompt = render(turns);
   // Keep the rebuilt prompt under the backend's aiComplete size guard
@@ -993,11 +1021,21 @@ function assistantFullPrompt(schemaText) {
   // sits under 30,000 units yet serialises past 32,768 bytes and gets a hard
   // "Prompt too long" instead of the silent eliding this loop exists for.
   // Transcripts are small, so a straight re-encode per iteration is fine.
-  const utf8Bytes = (s) => new TextEncoder().encode(s).length;
+  // Keep the latest read with its question and query. Replacing that read
+  // with ELIDED made even a successful retry look like missing data (#134).
+  const last = turns.at(-1);
+  const freshRead = last?.role === "tool" && last.text.startsWith("QUERY RESULT: ");
   while (utf8Bytes(prompt) > ASSIST_PROMPT_BUDGET) {
-    const i = turns.findIndex((t) => t.role === "tool" && t.text.length > ELIDED.length);
+    const i = turns.findIndex((t) => t.role === "tool" && t.text.length > ELIDED.length
+      && !(freshRead && t === last));
     if (i >= 0) turns[i] = { role: "tool", text: ELIDED };
-    else if (turns.length > 1) turns = turns.slice(1);
+    else if (freshRead && turns.length > 3) {
+      turns = [{ role: "user", text: asstLastUserText() }, ...turns.slice(-2)];
+    } else if (turns.length > 1) turns = turns.slice(1);
+    else if (freshRead && turns[0] === last) {
+      // A trap message can itself be larger than the available space.
+      turns = [{ role: "tool", text: "Query response too large. Select fewer fields." }];
+    }
     else break;   // a single enormous turn — nothing left to trim client-side
     prompt = render(turns);
   }
@@ -1610,6 +1648,7 @@ async function assistantRun() {
           }
         }
         const oql = asstJson(obj.oql);
+        const query = asstJson(obj);
         const qcan = obj.canister === "history" ? "history" : "exchange";
         // The raw OQL is deliberately NOT echoed into the chat (it read as
         // noise before every answer); it still lives in _asstTurns for the
@@ -1627,26 +1666,7 @@ async function assistantRun() {
           const degradedNote = res.degraded && res.degraded.length
             ? " (WARNING: " + res.degraded.length + " archive segment(s) unreachable — rows may be incomplete)"
             : "";
-          // Cap what feeds back to the model (#46.1) the way the candles tool
-          // does: first N rows, halved further while wide rows keep the
-          // serialisation over the character clamp (never below one row). The
-          // note tells the model to narrow the query instead of paging blind.
-          let fed = objs.slice(0, ASSIST_MAX_RESULT_ROWS);
-          let body = asstJson(fed);
-          while (fed.length > 1 && body.length > ASSIST_MAX_RESULT_CHARS) {
-            fed = fed.slice(0, Math.ceil(fed.length / 2));
-            body = asstJson(fed);
-          }
-          if (body.length > ASSIST_MAX_RESULT_CHARS) {
-            body = body.slice(0, ASSIST_MAX_RESULT_CHARS) + "…(row truncated)";
-          }
-          // The cap note STEERS (open-saas compact.ts capResult): it names the
-          // ways to narrow — fewer fields, a tighter where, a server-side
-          // aggregate — rather than inviting the model to page blind.
-          const capNote = fed.length < objs.length
-            ? " (first " + fed.length + " of " + objs.length + " rows — narrow the query: select fewer fields, a tighter where, or a server-side aggregate (groupBy + aggregate count/sum) instead of pulling rows)"
-            : "";
-          resultText = body + capNote + (res.hasMore ? " (truncated)" : "") + degradedNote;
+          resultText = assistantQueryResult(objs, query, (res.hasMore ? " (truncated)" : "") + degradedNote);
           assistantSetStep("Queried " + (obj.oql && obj.oql.start ? obj.oql.start : qcan) + ": " + objs.length + " row" + (objs.length === 1 ? "" : "s"));
         } catch (e) {
           const raw = e.message || String(e);
@@ -1657,7 +1677,7 @@ async function assistantRun() {
           assistantSetStep("Query failed — adjusting…");
         }
         if (stale()) return;   // the read may have rejected after a sign-out
-        _asstTurns.push({ role: "assistant", text: asstJson(obj) });
+        _asstTurns.push({ role: "assistant", text: query });
         _asstTurns.push({ role: "tool", text: "QUERY RESULT: " + ASST_FENCE.wrap(resultText) });
         landed = true;
         continue;

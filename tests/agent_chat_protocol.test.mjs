@@ -227,6 +227,45 @@ test("5. compaction under the byte cap: oldest tool results elided first, every 
   check("the newest user turn survives the trim", last.includes("more events 3"));
 });
 
+test("5b. a fresh SOL-ICPUSD book survives a large schema and a repeat query (#134)", async () => {
+  fresh();
+  // A full schema leaves less space than the per-result clamp. Each read
+  // fits that clamp alone but used to be wholly replaced by ELIDED.
+  appState.actor.schema = async () => JSON.stringify({ entities: [
+    { name: "order", fields: Array.from({ length: 800 }, (_, i) => ({ name: "attribute" + i })) },
+  ] });
+  let n = 0;
+  S.execute = () => {
+    n++;
+    return { rows: Array.from({ length: 48 }, (_, i) => [
+      { name: "market", value: { text: "SOL-ICPUSD" } },
+      { name: "id", value: { nat: BigInt(n * 100 + i) } },
+      { name: "price", value: { nat: 12000000000n } },
+      { name: "memo", value: { text: "€".repeat(65) } },
+    ]), hasMore: true, degraded: [] };
+  };
+  for (const question of ["show SOL-ICPUSD open orders", "yes, refresh the book"]) {
+    S.replies.push(QUERY, reply("book"));
+    await submit(question);
+    const p = lastPrompt();
+    const latest = p.slice(p.lastIndexOf("TOOL: QUERY RESULT: "));
+    const m = /TOOL: QUERY RESULT: <<<data ([0-9a-z]{8})>>>\n(\[.*\]) \(first \d+ of 48 rows .*\(truncated\)\n<<<end-data \1>>>/.exec(latest);
+    check("current question and complete fenced rows reach the model", p.includes(question) && !!m, p.slice(-250));
+    const rows = JSON.parse(m[2]);
+    check("the first row belongs to this read", rows[0].market === "SOL-ICPUSD" && rows[0].id === n * 100);
+    check("compaction keeps the request inside the UTF-8 budget", utf8(p) <= 30000);
+  }
+});
+
+test("5c. a single oversized order returns guidance instead of broken JSON", async () => {
+  fresh();
+  S.execute = () => ({ rows: [[{ name: "memo", value: { text: "€".repeat(20000) } }]], hasMore: false, degraded: [] });
+  S.replies.push(QUERY, reply("narrower"));
+  await submit("show orders");
+  check("a single huge row gets a fenced request for fewer fields", /TOOL: QUERY RESULT: <<<data [0-9a-z]{8}>>>\n.*select fewer fields.*\n<<<end-data /.test(lastPrompt()));
+  check("no incomplete row is sent", !lastPrompt().includes("€€") && utf8(lastPrompt()) <= 30000);
+});
+
 test("6. the dangling-turn pop: a first-call transport failure pops the user turn and refills the composer", async () => {
   fresh();
   const outage = { err: "outcall: Reject text: canister http outcall timed out" };
