@@ -982,15 +982,13 @@ function renderPrompt(sys, turns) {
     + "\n\nASSISTANT (one JSON object only):";
 }
 
-// Reserve the question, query and both data markers before fitting the
-// rows. The live schemas and market list can leave much less than 16 kB.
-function assistantQueryResult(objs, query, notes) {
-  const frame = renderPrompt(assistantSystemPromptCached(_oqlSchema), [
-    { role: "user", text: asstLastUserText() },
-    { role: "assistant", text: query },
-    { role: "tool", text: "QUERY RESULT: " + ASST_FENCE.wrap("") },
-  ]);
-  const room = Math.min(ASSIST_MAX_RESULT_BYTES, ASSIST_PROMPT_BUDGET - utf8Bytes(frame));
+function queryTurn(text) {
+  return { role: "tool", text: "QUERY RESULT: " + ASST_FENCE.wrap(text) };
+}
+
+// Fit whole rows and all notices, including the fallback for a single wide
+// row. A null result means even the guidance cannot fit alongside the query.
+function assistantQueryResult(objs, notes, room = ASSIST_MAX_RESULT_BYTES) {
   let fed = objs.slice(0, ASSIST_MAX_RESULT_ROWS);
   for (;;) {
     const capNote = fed.length < objs.length
@@ -999,47 +997,46 @@ function assistantQueryResult(objs, query, notes) {
     const result = asstJson(fed) + capNote + notes;
     if (utf8Bytes(result) <= room) return result;
     // Never cut through a JSON row. The full read remains in Workings.
-    if (fed.length <= 1) return "Query returned " + objs.length + " rows but the result is too large for this prompt. Please select fewer fields." + notes;
+    if (fed.length <= 1) {
+      const hint = "Result too large. Please select fewer fields." + notes;
+      return utf8Bytes(hint) <= room ? hint : null;
+    }
     fed = fed.slice(0, Math.ceil(fed.length / 2));
   }
 }
 
-function assistantFullPrompt(schemaText) {
+function assistantFullPrompt(schemaText, question, read) {
   const sys = assistantSystemPromptCached(schemaText);
   const render = (turns) => renderPrompt(sys, turns);
-  let turns = _asstTurns.slice();
+  const turns = _asstTurns.slice();
   let prompt = render(turns);
-  // Keep the rebuilt prompt under the backend's aiComplete size guard
-  // (AI_MAX_PROMPT_BYTES, GHSA-c6g7): an oversized transcript trips it on
-  // every later call, wedging the pane until reload (#46.1). Trim per call —
-  // elide the OLDEST tool feed-backs (the bulk) first, then drop the oldest
-  // turns outright, always keeping the newest turn. _asstTurns itself stays
-  // intact, so the chat and the Workings keep the full history.
+  if (utf8Bytes(prompt) <= ASSIST_PROMPT_BUDGET) return prompt;
+
+  // Keep the question, latest successful query and any subsequent calls
+  // together. A venue lookup, for example, still needs the book it explains.
+  // Only compact this request, never the transcript or the Workings table.
+  const keepFrom = read ? read.index : Math.max(turns.indexOf(question), turns.length - 2);
   const ELIDED = "(older tool output elided to fit the prompt — re-run the query if needed)";
-  // Measure what the wire sees: the backend guard counts UTF-8 BYTES
-  // (Text.encodeUtf8), not UTF-16 code units — a CJK/emoji-heavy transcript
-  // sits under 30,000 units yet serialises past 32,768 bytes and gets a hard
-  // "Prompt too long" instead of the silent eliding this loop exists for.
-  // Transcripts are small, so a straight re-encode per iteration is fine.
-  // Keep the latest read with its question and query. Replacing that read
-  // with ELIDED made even a successful retry look like missing data (#134).
-  const last = turns.at(-1);
-  const freshRead = last?.role === "tool" && last.text.startsWith("QUERY RESULT: ");
-  while (utf8Bytes(prompt) > ASSIST_PROMPT_BUDGET) {
-    const i = turns.findIndex((t) => t.role === "tool" && t.text.length > ELIDED.length
-      && !(freshRead && t === last));
-    if (i >= 0) turns[i] = { role: "tool", text: ELIDED };
-    else if (freshRead && turns.length > 3) {
-      turns = [{ role: "user", text: asstLastUserText() }, ...turns.slice(-2)];
-    } else if (turns.length > 1) turns = turns.slice(1);
-    else if (freshRead && turns[0] === last) {
-      // A trap message can itself be larger than the available space.
-      turns = [{ role: "tool", text: "Query response too large. Select fewer fields." }];
-    }
-    else break;   // a single enormous turn — nothing left to trim client-side
+  for (let i = 0; i < keepFrom; i++) {
+    if (turns[i].role !== "tool" || turns[i].text.length <= ELIDED.length) continue;
+    turns[i] = { role: "tool", text: ELIDED };
     prompt = render(turns);
+    if (utf8Bytes(prompt) <= ASSIST_PROMPT_BUDGET) return prompt;
   }
-  return prompt;
+
+  if (read) {
+    // Budget the actual wire format, including both data markers, the
+    // schemas and any later tool results, before re-fitting the rows.
+    const later = turns.slice(read.index + 2);
+    const frame = (text) => render([question, turns[read.index], queryTurn(text), ...later]);
+    const room = Math.min(ASSIST_MAX_RESULT_BYTES, ASSIST_PROMPT_BUDGET - utf8Bytes(frame("")));
+    const result = assistantQueryResult(read.rows, read.notes, room);
+    if (result === null) return null;
+    prompt = frame(result);
+  } else {
+    prompt = render(turns.filter((t, i) => t === question || i >= keepFrom));
+  }
+  return utf8Bytes(prompt) <= ASSIST_PROMPT_BUDGET ? prompt : null;
 }
 
 // Extract the first JSON object from the model's text (tolerates ``` fences / prose).
@@ -1545,6 +1542,8 @@ async function assistantRun() {
   // `landed` — whether any assistant/tool turn of THIS run reached the
   // transcript; a transport failure before that is the dangling-turn case.
   let landed = false;
+  const question = _asstTurns.at(-1);
+  let latestRead = null;   // retain rows for re-fitting only during this run
   let budget = ASSIST_MAX_STEPS;
   let finished = false;   // a final reply (or a terminal failure) rendered
   try {
@@ -1561,7 +1560,13 @@ async function assistantRun() {
     }
     for (let step = 0; step < budget; step++) {
       if (step > 0) assistantSetStep("Thinking…");
-      const prompt = assistantFullPrompt(_oqlSchema);
+      const prompt = assistantFullPrompt(_oqlSchema, question, latestRead);
+      if (prompt === null) {
+        assistantAddNote("The question and results are too large to send together. Try a shorter question or select fewer fields.");
+        if (!landed) assistantPopDanglingTurn();
+        finished = true;
+        break;
+      }
       // The LLM HTTPS outcall can time out transiently (slow Gemini response on
       // the non-replicated sim outcall). Retry once before surfacing the error;
       // genuine errors (bad key, quota, parse) fall through immediately.
@@ -1666,7 +1671,9 @@ async function assistantRun() {
           const degradedNote = res.degraded && res.degraded.length
             ? " (WARNING: " + res.degraded.length + " archive segment(s) unreachable — rows may be incomplete)"
             : "";
-          resultText = assistantQueryResult(objs, query, (res.hasMore ? " (truncated)" : "") + degradedNote);
+          const notes = (res.hasMore ? " (truncated)" : "") + degradedNote;
+          resultText = assistantQueryResult(objs, notes);
+          latestRead = { index: _asstTurns.length, rows: objs, notes };
           assistantSetStep("Queried " + (obj.oql && obj.oql.start ? obj.oql.start : qcan) + ": " + objs.length + " row" + (objs.length === 1 ? "" : "s"));
         } catch (e) {
           const raw = e.message || String(e);
@@ -1678,7 +1685,7 @@ async function assistantRun() {
         }
         if (stale()) return;   // the read may have rejected after a sign-out
         _asstTurns.push({ role: "assistant", text: query });
-        _asstTurns.push({ role: "tool", text: "QUERY RESULT: " + ASST_FENCE.wrap(resultText) });
+        _asstTurns.push(queryTurn(resultText));
         landed = true;
         continue;
       }

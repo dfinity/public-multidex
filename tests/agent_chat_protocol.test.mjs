@@ -266,6 +266,49 @@ test("5c. a single oversized order returns guidance instead of broken JSON", asy
   check("no incomplete row is sent", !lastPrompt().includes("€€") && utf8(lastPrompt()) <= 30000);
 });
 
+test("5d. a narrow budget never separates oversized-row guidance from its question", async () => {
+  const question = "show my SOL-ICPUSD orders";
+  // Measure the actual framing, including both random data markers, so
+  // changes to the system prompt don't move these boundary cases.
+  fresh();
+  S.execute = () => ({ rows: [], hasMore: false, degraded: [] });
+  S.replies.push(QUERY, reply("empty"));
+  await submit(question);
+  const frame = utf8(lastPrompt()) - utf8("[]");
+  for (const room of [100, 0]) {
+    fresh();
+    const padding = "x".repeat(30000 - frame - room - utf8("order()"));
+    appState.actor.schema = async () => JSON.stringify({ entities: [{ name: "order", fields: [{ name: padding }] }] });
+    S.execute = () => ({ rows: [[{ name: "memo", value: { text: "€".repeat(500) } }]], hasMore: true, degraded: [] });
+    S.replies.push(QUERY, reply("narrower"));
+    await submit(question);
+    check("every prompt keeps the question and fits the byte cap", S.prompts.every((p) => p.includes("USER: " + question) && utf8(p) <= 30000));
+    if (room) {
+      check("compact guidance and the truncation notice fit together", S.prompts.length === 2 && /select fewer fields.*\(truncated\)/i.test(lastPrompt()));
+    } else {
+      check("no outcall when even the guidance cannot fit", S.prompts.length === 1 && /narrower|fewer fields/i.test(rendered()));
+    }
+  }
+});
+
+test("5e. a venue lookup after a large query keeps the latest book and the guide together", async () => {
+  fresh();
+  const question = "estimate slippage on SOL-ICPUSD";
+  appState.actor.schema = async () => JSON.stringify({ entities: [{ name: "order", fields: [{ name: "x".repeat(3300) }] }] });
+  S.execute = () => ({ rows: Array.from({ length: 48 }, (_, i) => [
+    { name: "id", value: { nat: BigInt(500 + i) } },
+    { name: "memo", value: { text: "€".repeat(85) } },
+  ]), hasMore: true, degraded: ["offline"] });
+  S.replies.push(QUERY, { ok: '{"type":"venue"}' }, reply("estimated"));
+  await submit(question);
+  const p = lastPrompt();
+  const result = /TOOL: QUERY RESULT: <<<data ([0-9a-z]{8})>>>\n(\[.*\]) .*\(truncated\).*unreachable.*\n<<<end-data \1>>>/.exec(p);
+  check("the latest question, query and subsequent venue guide survive compaction", S.prompts.length === 3 && p.includes(question) && p.includes(QUERY.ok) && p.includes("TOOL: VENUE GUIDE"));
+  const rows = result && JSON.parse(result[2]);
+  check("the model gets fewer complete fenced rows with both notices", rows && rows[0].id === 500 && rows.length < 48, p.slice(-200));
+  check("all requests stay within the UTF-8 limit", S.prompts.every((prompt) => utf8(prompt) <= 30000));
+});
+
 test("6. the dangling-turn pop: a first-call transport failure pops the user turn and refills the composer", async () => {
   fresh();
   const outage = { err: "outcall: Reject text: canister http outcall timed out" };
